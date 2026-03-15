@@ -145,6 +145,10 @@ class GPUFFNModelRunner(LoRAModelRunnerMixin):
             if recv_metadata is not None and recv_metadata.recv_handle_list is not None:
                 for work in recv_metadata.recv_handle_list:
                     work.wait()
+
+            # Record MoE compute time for profiling
+            moe_start_time = time.perf_counter() if self.connector._timing_enabled else None
+
             # Try to use CUDA graph if available
             cuda_graph_info = self._find_cuda_graph(current_layer_idx, num_tokens)
             if cuda_graph_info is not None:
@@ -165,6 +169,13 @@ class GPUFFNModelRunner(LoRAModelRunnerMixin):
                     rank_ffn_output = self._execute_eager_mode(
                         hidden_states, current_layer_idx
                     )
+
+            # Record MoE compute time
+            if moe_start_time is not None:
+                moe_elapsed = time.perf_counter() - moe_start_time
+                # Use token count to determine prefill vs decode
+                is_prefill = num_tokens > 32
+                self.connector.record_moe_compute_time(moe_elapsed, is_prefill)
 
             recv_metadata.recv_handle_list = None
             self.connector.send_ffn_output(rank_ffn_output, recv_metadata)

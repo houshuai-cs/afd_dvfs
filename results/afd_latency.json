@@ -1,0 +1,56 @@
+{
+  "config": {
+    "model": "/share/models/deepseek-v2-lite/",
+    "batch_size": 8,
+    "input_len": 128,
+    "output_len": 8,
+    "attention_gpu": "0",
+    "ffn_gpu": "1",
+    "num_iters": 10,
+    "num_hidden_layers": 27
+  },
+  "latency": {
+    "mean": 0.42988989419827706,
+    "median": 0.42962414999783505,
+    "std": 0.0023825216124698594,
+    "p50": 0.42962414999783505,
+    "p90": 0.43227838061284274,
+    "p99": 0.4353306679666275
+  },
+  "ttft_ms": {
+    "mean": 404.6022533630843
+  },
+  "tpot_ms": {
+    "mean": 3.160955104399096
+  },
+  "throughput": {
+    "tokens_per_second": 148.87533032000385
+  },
+  "breakdown": {
+    "ttft": {
+      "total_ms": 404.6022533630843,
+      "attention_ms": 149.4110921660767,
+      "moe_ms": 224.11663824911506,
+      "p2p_ms": 31.074522947892547,
+      "attention_ratio": 0.3692789422801294,
+      "moe_ratio": 0.5539184134201941,
+      "p2p_ratio": 0.07680264429967648
+    },
+    "tpot": {
+      "total_ms": 3.160955104399096,
+      "attention_ms": 1.1672741575474743,
+      "moe_ms": 1.7509112363212114,
+      "p2p_ms": 0.24276971053041052,
+      "attention_ratio": 0.3692789422801294,
+      "moe_ratio": 0.5539184134201941,
+      "p2p_ratio": 0.07680264429967648
+    },
+    "raw": {
+      "avg_p2p_time_ms": 33.01668063213583,
+      "avg_send_attn_time_ms": 19.184258501627482,
+      "avg_recv_ffn_time_ms": 13.832422130508348,
+      "avg_compute_time_ms": 396.87321356614126,
+      "num_hidden_layers": 27
+    }
+  }
+}

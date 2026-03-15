@@ -736,6 +736,26 @@ class Worker(WorkerBase):
                 self._ffn_thread.join(timeout=5)
             logger.info("FFN server loop stopped")
 
+    # -------------------------------------------------------------------------
+    #                       AFD Timing Statistics RPC Methods
+    # -------------------------------------------------------------------------
+
+    def enable_afd_timing(self, enabled: bool = True) -> None:
+        """Enable AFD connector timing statistics collection."""
+        if hasattr(self.model_runner, 'afd_connector') and self.model_runner.afd_connector:
+            self.model_runner.afd_connector.enable_timing(enabled)
+
+    def get_afd_timing_stats(self) -> dict:
+        """Get timing statistics from AFD connector."""
+        if hasattr(self.model_runner, 'afd_connector') and self.model_runner.afd_connector:
+            return self.model_runner.afd_connector.get_timing_stats()
+        return {}
+
+    def reset_afd_timing_stats(self) -> None:
+        """Reset AFD connector timing statistics."""
+        if hasattr(self.model_runner, 'afd_connector') and self.model_runner.afd_connector:
+            self.model_runner.afd_connector.reset_timing_stats()
+
     def _eplb_before_scale_down(self, old_ep_size: int, new_ep_size: int) -> None:
         from vllm.distributed.parallel_state import get_ep_group
 

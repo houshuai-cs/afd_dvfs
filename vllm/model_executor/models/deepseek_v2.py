@@ -24,6 +24,7 @@
 # limitations under the License.
 """Inference-only DeepseekV2/DeepseekV3 model."""
 
+import time
 import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
@@ -1414,9 +1415,20 @@ class DeepseekV2Model(nn.Module):
                     hidden_states = ubatch_hidden_states[stage_i]
 
                 current_positions = afd_metadata.positions_list[stage_i]
+
+                # Record attention compute time for profiling
+                attn_start_time = time.perf_counter() if afd_connector._timing_enabled else None
+
                 hidden_states, residual = layer(
                     current_positions, hidden_states, residual, llama_4_scaling
                 )
+
+                # Record attention compute time
+                if attn_start_time is not None:
+                    attn_elapsed = time.perf_counter() - attn_start_time
+                    # Use token count to determine prefill vs decode
+                    is_prefill = hidden_states.shape[0] > 32
+                    afd_connector.record_attn_compute_time(attn_elapsed, is_prefill)
 
                 ubatch_hidden_states[stage_i] = hidden_states
                 ubatch_residual[stage_i] = residual

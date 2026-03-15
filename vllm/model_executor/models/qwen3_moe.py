@@ -23,10 +23,11 @@
 # limitations under the License.
 """Inference-only Qwen3MoE model compatible with HuggingFace weights."""
 
+import time
 import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
-from typing import Any
+from typing import Any, Optional
 
 import torch
 from torch import nn
@@ -40,6 +41,9 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.distributed.afd_transfer.afd_connector.metadata import AFDConnectorMetadata
+from vllm.forward_context import AFDMetadata, get_forward_context
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_enabled, dbo_yield
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe import FusedMoE
@@ -326,44 +330,56 @@ class Qwen3MoeDecoderLayer(nn.Module):
         dual_chunk_attention_config = getattr(
             config, "dual_chunk_attention_config", None
         )
-        self.self_attn = Qwen3MoeAttention(
-            hidden_size=self.hidden_size,
-            num_heads=config.num_attention_heads,
-            num_kv_heads=config.num_key_value_heads,
-            rope_parameters=config.rope_parameters,
-            max_position_embeddings=max_position_embeddings,
-            rms_norm_eps=config.rms_norm_eps,
-            qkv_bias=getattr(config, "attention_bias", False),
-            head_dim=getattr(config, "head_dim", None),
-            cache_config=cache_config,
-            quant_config=quant_config,
-            prefix=f"{prefix}.self_attn",
-            dual_chunk_attention_config=dual_chunk_attention_config,
-        )
+
+        afd_config = vllm_config.afd_config
+        self.afd_role = afd_config.afd_role if afd_config is not None else None
+        layer_idx = extract_layer_index(prefix)
+        self.layer_idx = layer_idx
+
+        if self.afd_role is None or self.afd_role == "attention":
+            self.self_attn = Qwen3MoeAttention(
+                hidden_size=self.hidden_size,
+                num_heads=config.num_attention_heads,
+                num_kv_heads=config.num_key_value_heads,
+                rope_parameters=config.rope_parameters,
+                max_position_embeddings=max_position_embeddings,
+                rms_norm_eps=config.rms_norm_eps,
+                qkv_bias=getattr(config, "attention_bias", False),
+                head_dim=getattr(config, "head_dim", None),
+                cache_config=cache_config,
+                quant_config=quant_config,
+                prefix=f"{prefix}.self_attn",
+                dual_chunk_attention_config=dual_chunk_attention_config,
+            )
 
         # `mlp_only_layers` in the config.
-        layer_idx = extract_layer_index(prefix)
         mlp_only_layers = (
             [] if not hasattr(config, "mlp_only_layers") else config.mlp_only_layers
         )
-        if (layer_idx not in mlp_only_layers) and (
-            config.num_experts > 0 and (layer_idx + 1) % config.decoder_sparse_step == 0
-        ):
-            self.mlp = Qwen3MoeSparseMoeBlock(
-                vllm_config=vllm_config, prefix=f"{prefix}.mlp"
-            )
-        else:
-            self.mlp = Qwen3MoeMLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                hidden_act=config.hidden_act,
-                quant_config=quant_config,
-                prefix=f"{prefix}.mlp",
-            )
+        if self.afd_role is None or self.afd_role == "ffn":
+            if (layer_idx not in mlp_only_layers) and (
+                config.num_experts > 0 and (layer_idx + 1) % config.decoder_sparse_step == 0
+            ):
+                self.mlp = Qwen3MoeSparseMoeBlock(
+                    vllm_config=vllm_config, prefix=f"{prefix}.mlp"
+                )
+            else:
+                self.mlp = Qwen3MoeMLP(
+                    hidden_size=config.hidden_size,
+                    intermediate_size=config.intermediate_size,
+                    hidden_act=config.hidden_act,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.mlp",
+                )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+
+    def compute_ffn_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        assert self.afd_role == "ffn"
+        hidden_states = self.mlp(hidden_states)
+        return hidden_states
 
     def forward(
         self,
@@ -384,6 +400,8 @@ class Qwen3MoeDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        if self.afd_role == "attention":
+            return hidden_states, residual  # skip mlp, handled by forward_with_afd_v2
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
@@ -398,6 +416,9 @@ class Qwen3MoeModel(nn.Module):
         parallel_config = vllm_config.parallel_config
         eplb_config = parallel_config.eplb_config
         self.num_redundant_experts = eplb_config.num_redundant_experts
+
+        afd_config = vllm_config.afd_config
+        self.afd_role = afd_config.afd_role if afd_config is not None else None
 
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
@@ -424,6 +445,83 @@ class Qwen3MoeModel(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def compute_ffn_output(
+        self, hidden_states: torch.Tensor, layer_idx: int
+    ) -> torch.Tensor:
+        return self.layers[layer_idx].compute_ffn_output(hidden_states)
+
+    def forward_with_afd_v2(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        positions: torch.Tensor,
+        afd_metadata: AFDMetadata,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        forward_context = get_forward_context()
+
+        ubatch_hidden_states = []
+        ubatch_residual = []
+        start_idx = 0
+        for pos in afd_metadata.positions_list:
+            num_tokens = pos.shape[0]
+            end_idx = start_idx + num_tokens
+            ubatch_hidden_states.append(hidden_states[start_idx:end_idx])
+            ubatch_residual.append(
+                residual[start_idx:end_idx] if residual is not None else None
+            )
+            start_idx = end_idx
+
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            for stage_i in range(forward_context.afd_metadata.num_of_stages):
+                afd_connector = afd_metadata.afd_connector
+                forward_context.attn_metadata = afd_metadata.attn_metadata_list[stage_i]
+                forward_context.dp_metadata = afd_metadata.dp_metadata_list[stage_i]
+                residual = ubatch_residual[stage_i]
+
+                if layer.layer_idx > 0:
+                    hidden_states = afd_connector.recv_ffn_output()
+                else:
+                    hidden_states = ubatch_hidden_states[stage_i]
+
+                current_positions = afd_metadata.positions_list[stage_i]
+
+                attn_start_time = (
+                    time.perf_counter() if afd_connector._timing_enabled else None
+                )
+                hidden_states, residual = layer(
+                    current_positions, hidden_states, residual
+                )
+                if attn_start_time is not None:
+                    attn_elapsed = time.perf_counter() - attn_start_time
+                    afd_connector.record_attn_compute_time(
+                        attn_elapsed, hidden_states.shape[0] > 32
+                    )
+
+                ubatch_hidden_states[stage_i] = hidden_states
+                ubatch_residual[stage_i] = residual
+
+                metadata = AFDConnectorMetadata.create_attention_metadata(
+                    layer_idx=layer.layer_idx,
+                    stage_idx=stage_i,
+                    seq_len=hidden_states.shape[0],
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                    num_of_stages=afd_metadata.num_of_stages,
+                    afd_tokens_lens=afd_metadata.afd_tokens_lens,
+                )
+                afd_connector.send_attn_output(hidden_states, metadata)
+
+        for stage_i in range(afd_metadata.num_of_stages):
+            ubatch_hidden_states[stage_i] = afd_connector.recv_ffn_output()
+
+        hidden_states = torch.cat(ubatch_hidden_states, dim=0)
+        residual = (
+            torch.cat(ubatch_residual, dim=0)
+            if any(r is not None for r in ubatch_residual)
+            else None
+        )
+        return hidden_states, residual
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -442,18 +540,25 @@ class Qwen3MoeModel(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
-        aux_hidden_states = []
-        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
-        ):
-            # Collect auxiliary hidden states if specified
-            if layer_idx in self.aux_hidden_state_layers:
-                aux_hidden_state = (
-                    hidden_states + residual if residual is not None else hidden_states
-                )
-                aux_hidden_states.append(aux_hidden_state)
-            hidden_states, residual = layer(positions, hidden_states, residual)
+        forward_ctx = get_forward_context()
+        afd_metadata = forward_ctx.afd_metadata if forward_ctx is not None else None
+
+        if afd_metadata is not None:
+            hidden_states, residual = self.forward_with_afd_v2(
+                hidden_states, residual, positions, afd_metadata
+            )
+        else:
+            aux_hidden_states = []
+            for layer_idx, layer in enumerate(
+                islice(self.layers, self.start_layer, self.end_layer),
+                start=self.start_layer,
+            ):
+                if layer_idx in self.aux_hidden_state_layers:
+                    aux_hidden_state = (
+                        hidden_states + residual if residual is not None else hidden_states
+                    )
+                    aux_hidden_states.append(aux_hidden_state)
+                hidden_states, residual = layer(positions, hidden_states, residual)
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
@@ -461,8 +566,7 @@ class Qwen3MoeModel(nn.Module):
             )
         hidden_states, _ = self.norm(hidden_states, residual)
 
-        # Return auxiliary hidden states if collected
-        if len(aux_hidden_states) > 0:
+        if afd_metadata is None and len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
         return hidden_states
 
@@ -475,6 +579,23 @@ class Qwen3MoeModel(nn.Module):
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.num_experts,
             num_redundant_experts=self.num_redundant_experts,
+        )
+
+    def is_moe_weight(self, name: str) -> bool:
+        return any(
+            k in name for k in ("experts", "gate", "up_proj", "down_proj")
+        )
+
+    def is_common_weight(self, name: str) -> bool:
+        return any(
+            k in name
+            for k in (
+                "lm_head",
+                "model.norm.weight",
+                "embed_tokens",
+                "input_layernorm",
+                "post_attention_layernorm",
+            )
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -518,6 +639,11 @@ class Qwen3MoeModel(nn.Module):
                 weight_loader(param, loaded_weight)
                 loaded_params.add(scale_name)
                 continue
+
+            # AFD role guards: attention role skips MoE weights
+            if self.afd_role == "attention" and self.is_moe_weight(name):
+                continue
+
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 # Skip non-stacked layers and experts (experts handled below).
                 if weight_name not in name:
@@ -565,6 +691,10 @@ class Qwen3MoeModel(nn.Module):
                     # attempted to load as other weights later
                     is_expert_weight = True
 
+                    # attention role: skip expert weights
+                    if self.afd_role is not None and self.afd_role == "attention":
+                        continue
+
                     # Do not modify `name` since the loop may continue here
                     # Instead, create a new variable
                     name_mapped = name.replace(weight_name, param_name)
@@ -602,6 +732,14 @@ class Qwen3MoeModel(nn.Module):
                         # We've checked that this is an expert weight
                         # However it's not mapped locally to this rank
                         # So we simply skip it
+                        continue
+
+                    # ffn role: skip non-MoE, non-common weights
+                    if (
+                        self.afd_role == "ffn"
+                        and not self.is_moe_weight(name)
+                        and not self.is_common_weight(name)
+                    ):
                         continue
 
                     # Skip loading extra parameters for GPTQ/modelopt models.
@@ -652,6 +790,10 @@ class Qwen3MoeForCausalLM(
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
+        self.afd_config = vllm_config.afd_config
+        self.afd_role = (
+            self.afd_config.afd_role if self.afd_config is not None else None
+        )
         # Only perform the following mapping when Qwen3MoeMLP exists
         if getattr(config, "mlp_only_layers", []):
             self.packed_modules_mapping["gate_up_proj"] = ["gate_proj", "up_proj"]
@@ -736,6 +878,11 @@ class Qwen3MoeForCausalLM(
         )
         return hidden_states
 
+    def compute_ffn_output(
+        self, hidden_states: torch.Tensor, current_layer_idx: int
+    ) -> torch.Tensor:
+        return self.model.compute_ffn_output(hidden_states, current_layer_idx)
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
@@ -749,3 +896,20 @@ class Qwen3MoeForCausalLM(
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
+
+    def is_moe_weight(self, name: str) -> bool:
+        return any(
+            k in name for k in ("experts", "gate", "up_proj", "down_proj")
+        )
+
+    def is_common_weight(self, name: str) -> bool:
+        return any(
+            k in name
+            for k in (
+                "lm_head",
+                "model.norm.weight",
+                "embed_tokens",
+                "input_layernorm",
+                "post_attention_layernorm",
+            )
+        )
